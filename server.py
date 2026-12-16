@@ -28,43 +28,13 @@ CACHE: dict = {}
 CACHE_TTL_S = int(os.getenv("CACHE_TTL_S", "15"))
 
 
-# ── Sesión curl_cffi con impersonate="chrome" para evitar bloqueo de Yahoo ──
-def _make_session():
-    """
-    Crea una sesión curl_cffi que imita el fingerprint TLS de Chrome.
-    Yahoo bloquea IPs de datacenter (Render, AWS) si detecta TLS de un bot.
-    """
-    try:
-        from curl_cffi.requests import Session as CurlSession
-        s = CurlSession(impersonate="chrome")
-        s.headers.update({
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-        })
-        log.info("Usando curl_cffi con Chrome TLS fingerprint")
-        return s
-    except Exception as e:
-        log.warning(f"No se pudo crear curl_cffi session: {e}. Usando requests simple.")
-        import requests
-        s = requests.Session()
-        s.headers.update({
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-        })
-        return s
-
-
-_SESSION = _make_session()
-
-
+# ── No forzar session personalizada ──
+# yfinance 1.x ya usa curl_cffi con impersonate="chrome" por defecto via
+# yfinance._http. Pasarle una session externa (incluso curl_cffi) puede
+# desincronizar el singleton YfData (cookie/crumb). Mejor dejarlo usar
+# su propia sesión interna.
 def _get_spx() -> yf.Ticker:
-    return yf.Ticker("^SPX", session=_SESSION)
+    return yf.Ticker("^SPX")
 
 
 @asynccontextmanager
@@ -179,19 +149,16 @@ def health():
 
 @app.get("/debug", tags=["Monitor"])
 def debug():
-    """Diagnóstico para ver si curl_cffi funciona con Yahoo."""
+    """Diagnóstico para ver el estado de la conexión con Yahoo Finance."""
     import sys
     info = {
         "python": sys.version,
-        "session_type": type(_SESSION).__module__ + "." + type(_SESSION).__qualname__,
-        "curl_cffi_available": True,
     }
     try:
-        from curl_cffi.requests import Session as CurlSession
-        info["curl_cffi_ok"] = isinstance(_SESSION, CurlSession)
+        from curl_cffi.requests import Session
+        info["curl_cffi"] = True
     except Exception:
-        info["curl_cffi_available"] = False
-        info["curl_cffi_ok"] = False
+        info["curl_cffi"] = False
 
     # Test Yahoo connection
     try:
@@ -199,12 +166,39 @@ def debug():
         t0 = datetime.now()
         info_spx = spx.info
         elapsed = (datetime.now() - t0).total_seconds()
-        info["yahoo_status"] = "ok"
-        info["yahoo_elapsed_s"] = round(elapsed, 2)
+        info["yahoo_info"] = "ok"
+        info["yahoo_info_elapsed_s"] = round(elapsed, 2)
         info["spot"] = info_spx.get("regularMarketPrice", "N/A")
     except Exception as e:
-        info["yahoo_status"] = "error"
-        info["yahoo_error"] = str(e)
+        info["yahoo_info"] = "error"
+        info["yahoo_info_error"] = str(e)
+
+    # Test options endpoint
+    try:
+        t0 = datetime.now()
+        opts = spx.options
+        elapsed = (datetime.now() - t0).total_seconds()
+        info["yahoo_options"] = "ok"
+        info["yahoo_options_elapsed_s"] = round(elapsed, 2)
+        info["expirations_count"] = len(opts)
+        info["first_expirations"] = opts[:3]
+    except Exception as e:
+        info["yahoo_options"] = "error"
+        info["yahoo_options_error"] = str(e)[:200]
+
+    # Test option_chain for one expiry
+    try:
+        if info.get("yahoo_options") == "ok" and opts:
+            t0 = datetime.now()
+            chain = spx.option_chain(opts[0])
+            elapsed = (datetime.now() - t0).total_seconds()
+            info["yahoo_chain"] = "ok"
+            info["yahoo_chain_elapsed_s"] = round(elapsed, 2)
+            info["calls_count"] = len(chain.calls)
+            info["puts_count"] = len(chain.puts)
+    except Exception as e:
+        info["yahoo_chain"] = "error"
+        info["yahoo_chain_error"] = str(e)[:200]
 
     return info
 
