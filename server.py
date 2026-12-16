@@ -10,6 +10,7 @@ Endpoints:
 import json
 import logging
 import os
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -22,25 +23,16 @@ from fastapi.responses import JSONResponse
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("spx-proxy")
 
-app = FastAPI(title="SPX Options Proxy", version="1.0")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["GET"],
-    allow_headers=["*"],
-)
-
 CACHE: dict = {}
 CACHE_TTL_S = int(os.getenv("CACHE_TTL_S", "15"))
 
 
 def _get_spx() -> yf.Ticker:
-    return yf.Ticker("SPX")
+    return yf.Ticker("^SPX")
 
 
-@app.on_event("startup")
-def warm_cache():
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     """Pre-carga el SPX ticker al arrancar para evitar cold start lento."""
     try:
         spx = _get_spx()
@@ -48,6 +40,17 @@ def warm_cache():
         log.info("SPX ticker pre-cargado exitosamente")
     except Exception as e:
         log.warning(f"No se pudo pre-cargar SPX: {e}")
+    yield
+
+
+app = FastAPI(title="SPX Options Proxy", version="1.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET"],
+    allow_headers=["*"],
+)
 
 
 def _cache_or_fetch(key: str, ttl: int, fetcher):
@@ -119,7 +122,9 @@ def get_options():
         if not filtered:
             raise ValueError("No expirations within 14 days")
 
-        spot = None
+        # Obtener spot price desde info
+        info = spx.info or {}
+        spot = _safe_float(info.get("regularMarketPrice")) or _safe_float(info.get("previousClose")) or 0
         all_contracts = []
 
         # Fetch option chains en paralelo
@@ -135,13 +140,6 @@ def get_options():
                 except Exception as e:
                     log.warning(f"Error fetching {exp}: {e}")
                     continue
-
-                # Extraer spot del primer registro disponible
-                if spot is None:
-                    for _, row in chain.calls.iterrows():
-                        spot = _safe_float(row.get("currentPrice")) or spot
-                        if spot:
-                            break
 
                 for _, row in chain.calls.iterrows():
                     strike = _safe_float(row.get("strike"))
