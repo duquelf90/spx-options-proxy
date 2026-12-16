@@ -10,11 +10,13 @@ Endpoints:
 import json
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pandas as pd
+import requests
 import yfinance as yf
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -23,12 +25,24 @@ from fastapi.responses import JSONResponse
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("spx-proxy")
 
+# ── Sesión HTTP con headers de navegador real para evitar bloqueo de Yahoo ──
+_SESSION = requests.Session()
+_SESSION.headers.update({
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,es;q=0.8",
+})
+
 CACHE: dict = {}
 CACHE_TTL_S = int(os.getenv("CACHE_TTL_S", "15"))
 
 
 def _get_spx() -> yf.Ticker:
-    return yf.Ticker("^SPX")
+    return yf.Ticker("^SPX", session=_SESSION)
 
 
 @asynccontextmanager
