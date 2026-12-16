@@ -15,7 +15,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
 import pandas as pd
-import requests
 import yfinance as yf
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,24 +24,16 @@ from pydantic import BaseModel, Field
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("spx-proxy")
 
-# ── Sesión HTTP con headers de navegador real para evitar bloqueo de Yahoo ──
-_SESSION = requests.Session()
-_SESSION.headers.update({
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9,es;q=0.8",
-})
-
 CACHE: dict = {}
 CACHE_TTL_S = int(os.getenv("CACHE_TTL_S", "15"))
 
 
+# ⚠️  No pasar session personalizada: yfinance 1.x ya usa curl_cffi con
+#     impersonate="chrome" por defecto, que imita el fingerprint TLS real
+#     de Chrome. Pasar un requests.Session() común DESACTIVA esa protección
+#     y Yahoo bloquea las IPs de datacenter (Render, AWS, etc.).
 def _get_spx() -> yf.Ticker:
-    return yf.Ticker("^SPX", session=_SESSION)
+    return yf.Ticker("^SPX")
 
 
 @asynccontextmanager
