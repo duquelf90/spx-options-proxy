@@ -121,7 +121,7 @@ def _safe_int(v, default=None):
 
 
 @app.get("/spx/options")
-def get_options():
+def get_options(expiry: str = None, option_type: str = None):
     def fetch():
         spx = _get_spx()
         raw_expirations = spx.options
@@ -129,12 +129,18 @@ def get_options():
         if not raw_expirations:
             raise ValueError("No expiration dates returned from Yahoo")
 
-        # Limitar a 14 días, máximo 10 expiraciones
-        cutoff = (datetime.now() + timedelta(days=14)).strftime("%Y-%m-%d")
-        filtered = sorted([d for d in raw_expirations if d <= cutoff])[:10]
+        if expiry:
+            # Validar que la expiración exista
+            if expiry not in raw_expirations:
+                raise ValueError(f"Expiration {expiry} not available from Yahoo")
+            targets = [expiry]
+        else:
+            # Limitar a 14 días, máximo 10 expiraciones
+            cutoff = (datetime.now() + timedelta(days=14)).strftime("%Y-%m-%d")
+            targets = sorted([d for d in raw_expirations if d <= cutoff])[:10]
 
-        if not filtered:
-            raise ValueError("No expirations within 14 days")
+        if not targets:
+            raise ValueError("No expirations available")
 
         # Obtener spot price desde info
         info = spx.info or {}
@@ -144,7 +150,7 @@ def get_options():
         # Fetch option chains en paralelo
         with ThreadPoolExecutor(max_workers=4) as executor:
             future_map = {
-                executor.submit(spx.option_chain, exp): exp for exp in filtered
+                executor.submit(spx.option_chain, exp): exp for exp in targets
             }
 
             for future in as_completed(future_map):
@@ -156,6 +162,8 @@ def get_options():
                     continue
 
                 for _, row in chain.calls.iterrows():
+                    if option_type == "put":
+                        continue
                     strike = _safe_float(row.get("strike"))
                     if not strike or strike <= 0:
                         continue
@@ -170,6 +178,8 @@ def get_options():
                     })
 
                 for _, row in chain.puts.iterrows():
+                    if option_type == "call":
+                        continue
                     strike = _safe_float(row.get("strike"))
                     if not strike or strike <= 0:
                         continue
@@ -185,12 +195,14 @@ def get_options():
 
         return {
             "spot": spot or 0,
-            "availableExpirations": filtered,
+            "availableExpirations": targets,
             "contracts": all_contracts,
         }
 
+    # Cache key incluye parámetros para no mezclar resultados
+    cache_key = f"options_{expiry or 'all'}_{option_type or 'all'}"
     try:
-        result = _cache_or_fetch("options", CACHE_TTL_S, fetch)
+        result = _cache_or_fetch(cache_key, CACHE_TTL_S, fetch)
         return JSONResponse(result)
     except Exception as e:
         raise HTTPException(500, f"Failed to fetch options: {e}")
