@@ -7,20 +7,20 @@ Endpoints:
   GET /spx/spot     → solo el spot price de SPX (rápido, sin options)
   GET /health       → health check
 """
-import json
 import logging
 import os
-import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Optional
 
 import pandas as pd
 import requests
 import yfinance as yf
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("spx-proxy")
@@ -57,7 +57,50 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="SPX Options Proxy", version="1.0", lifespan=lifespan)
+# ── Modelos Pydantic para Swagger ──
+
+
+class HealthResponse(BaseModel):
+    status: str = Field(..., description="Estado del servicio")
+    service: str = Field(..., description="Nombre del servicio")
+
+
+class SpotResponse(BaseModel):
+    spot: float = Field(..., description="Precio actual del índice SPX (regularMarketPrice)")
+
+
+class Contract(BaseModel):
+    strike: float = Field(..., description="Precio de ejercicio")
+    type: str = Field(..., description="Tipo: 'call' o 'put'")
+    expiry: str = Field(..., description="Fecha de expiración (YYYY-MM-DD)")
+    bid: Optional[float] = Field(None, description="Precio bid")
+    ask: Optional[float] = Field(None, description="Precio ask")
+    iv: Optional[float] = Field(None, description="Volatilidad implícita")
+    openInterest: Optional[int] = Field(None, description="Open Interest")
+
+
+class OptionsResponse(BaseModel):
+    spot: float = Field(..., description="Precio actual del índice SPX")
+    availableExpirations: list[str] = Field(..., description="Lista de fechas de expiración incluidas")
+    contracts: list[Contract] = Field(..., description="Lista de contratos de opciones")
+
+
+# ── App ──
+
+app = FastAPI(
+    title="SPX Options Proxy",
+    description=(
+        "Proxy que expone datos de opciones del índice **S&P 500 (^SPX)** "
+        "obtenidos desde Yahoo Finance. Diseñado para alimentar motores de "
+        "GEX (Gamma Exposure) y análisis de opciones.\n\n"
+        "## Uso\n"
+        "- Sin filtros: devuelve todas las expiraciones disponibles en los próximos 14 días (máx. 10).\n"
+        "- Con `?expiry=YYYY-MM-DD`: solo los contratos de esa fecha.\n"
+        "- Con `?option_type=call` o `?option_type=put`: filtra por tipo."
+    ),
+    version="2.0",
+    lifespan=lifespan,
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -67,6 +110,9 @@ app.add_middleware(
 )
 
 
+# ── Helpers ──
+
+
 def _cache_or_fetch(key: str, ttl: int, fetcher):
     now = datetime.now().timestamp()
     if key in CACHE and (now - CACHE[key]["ts"]) < ttl:
@@ -74,26 +120,6 @@ def _cache_or_fetch(key: str, ttl: int, fetcher):
     data = fetcher()
     CACHE[key] = {"data": data, "ts": now}
     return data
-
-
-@app.get("/health")
-def health():
-    return {"status": "ok", "service": "spx-options-proxy"}
-
-
-@app.get("/spx/spot")
-def get_spot():
-    def fetch():
-        spx = _get_spx()
-        info = spx.info or {}
-        return {"spot": info.get("regularMarketPrice") or info.get("previousClose") or 0}
-
-    try:
-        result = _cache_or_fetch("spot", 15, fetch)
-        return JSONResponse(result)
-    except Exception as e:
-        log.error(f"Error fetching spot: {e}")
-        raise HTTPException(500, f"Failed to fetch spot: {e}")
 
 
 def _safe_float(v, default=None):
@@ -120,8 +146,62 @@ def _safe_int(v, default=None):
         return default
 
 
-@app.get("/spx/options")
-def get_options(expiry: str = None, option_type: str = None):
+# ── Endpoints ──
+
+
+@app.get("/health", response_model=HealthResponse, tags=["Monitor"])
+def health():
+    """Health check del servicio."""
+    return {"status": "ok", "service": "spx-options-proxy"}
+
+
+@app.get("/spx/spot", response_model=SpotResponse, tags=["SPX"])
+def get_spot():
+    """
+    Obtiene el precio spot actual del índice S&P 500.
+
+    Fuente: Yahoo Finance `^SPX.info.regularMarketPrice`.
+    Resultado en caché por 15 segundos.
+    """
+    def fetch():
+        spx = _get_spx()
+        info = spx.info or {}
+        return {"spot": info.get("regularMarketPrice") or info.get("previousClose") or 0}
+
+    try:
+        result = _cache_or_fetch("spot", 15, fetch)
+        return JSONResponse(result)
+    except Exception as e:
+        log.error(f"Error fetching spot: {e}")
+        raise HTTPException(500, f"Failed to fetch spot: {e}")
+
+
+@app.get("/spx/options", response_model=OptionsResponse, tags=["SPX"])
+def get_options(
+    expiry: Optional[str] = Query(
+        None,
+        description="Fecha de expiración específica en formato YYYY-MM-DD. Si se omite, devuelve las expiraciones disponibles en los próximos 14 días (máx. 10).",
+        examples=["2026-12-18"],
+    ),
+    option_type: Optional[str] = Query(
+        None,
+        description="Filtrar por tipo de opción: `call` o `put`. Si se omite, devuelve ambos.",
+        examples=["put"],
+    ),
+):
+    """
+    Obtiene la cadena de opciones (options chain) del índice S&P 500.
+
+    ### Comportamiento
+    - **Sin filtros**: devuelve todas las expiraciones dentro de los próximos 14 días (máximo 10).
+    - **`?expiry=YYYY-MM-DD`**: devuelve solo los contratos de esa fecha específica.
+    - **`?option_type=call`** o **`?option_type=put`**: filtra solo calls o solo puts.
+    - Los parámetros se pueden combinar.
+
+    ### Cache
+    Resultado en caché por `CACHE_TTL_S` segundos (default: 15).
+    La clave de caché incluye los parámetros para no mezclar respuestas.
+    """
     def fetch():
         spx = _get_spx()
         raw_expirations = spx.options
@@ -130,24 +210,20 @@ def get_options(expiry: str = None, option_type: str = None):
             raise ValueError("No expiration dates returned from Yahoo")
 
         if expiry:
-            # Validar que la expiración exista
             if expiry not in raw_expirations:
                 raise ValueError(f"Expiration {expiry} not available from Yahoo")
             targets = [expiry]
         else:
-            # Limitar a 14 días, máximo 10 expiraciones
             cutoff = (datetime.now() + timedelta(days=14)).strftime("%Y-%m-%d")
             targets = sorted([d for d in raw_expirations if d <= cutoff])[:10]
 
         if not targets:
             raise ValueError("No expirations available")
 
-        # Obtener spot price desde info
         info = spx.info or {}
         spot = _safe_float(info.get("regularMarketPrice")) or _safe_float(info.get("previousClose")) or 0
         all_contracts = []
 
-        # Fetch option chains en paralelo
         with ThreadPoolExecutor(max_workers=4) as executor:
             future_map = {
                 executor.submit(spx.option_chain, exp): exp for exp in targets
@@ -199,7 +275,6 @@ def get_options(expiry: str = None, option_type: str = None):
             "contracts": all_contracts,
         }
 
-    # Cache key incluye parámetros para no mezclar resultados
     cache_key = f"options_{expiry or 'all'}_{option_type or 'all'}"
     try:
         result = _cache_or_fetch(cache_key, CACHE_TTL_S, fetch)
