@@ -28,12 +28,43 @@ CACHE: dict = {}
 CACHE_TTL_S = int(os.getenv("CACHE_TTL_S", "15"))
 
 
-# ⚠️  No pasar session personalizada: yfinance 1.x ya usa curl_cffi con
-#     impersonate="chrome" por defecto, que imita el fingerprint TLS real
-#     de Chrome. Pasar un requests.Session() común DESACTIVA esa protección
-#     y Yahoo bloquea las IPs de datacenter (Render, AWS, etc.).
+# ── Sesión curl_cffi con impersonate="chrome" para evitar bloqueo de Yahoo ──
+def _make_session():
+    """
+    Crea una sesión curl_cffi que imita el fingerprint TLS de Chrome.
+    Yahoo bloquea IPs de datacenter (Render, AWS) si detecta TLS de un bot.
+    """
+    try:
+        from curl_cffi.requests import Session as CurlSession
+        s = CurlSession(impersonate="chrome")
+        s.headers.update({
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+        })
+        log.info("Usando curl_cffi con Chrome TLS fingerprint")
+        return s
+    except Exception as e:
+        log.warning(f"No se pudo crear curl_cffi session: {e}. Usando requests simple.")
+        import requests
+        s = requests.Session()
+        s.headers.update({
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+        })
+        return s
+
+
+_SESSION = _make_session()
+
+
 def _get_spx() -> yf.Ticker:
-    return yf.Ticker("^SPX")
+    return yf.Ticker("^SPX", session=_SESSION)
 
 
 @asynccontextmanager
@@ -144,6 +175,38 @@ def _safe_int(v, default=None):
 def health():
     """Health check del servicio."""
     return {"status": "ok", "service": "spx-options-proxy"}
+
+
+@app.get("/debug", tags=["Monitor"])
+def debug():
+    """Diagnóstico para ver si curl_cffi funciona con Yahoo."""
+    import sys
+    info = {
+        "python": sys.version,
+        "session_type": type(_SESSION).__module__ + "." + type(_SESSION).__qualname__,
+        "curl_cffi_available": True,
+    }
+    try:
+        from curl_cffi.requests import Session as CurlSession
+        info["curl_cffi_ok"] = isinstance(_SESSION, CurlSession)
+    except Exception:
+        info["curl_cffi_available"] = False
+        info["curl_cffi_ok"] = False
+
+    # Test Yahoo connection
+    try:
+        spx = _get_spx()
+        t0 = datetime.now()
+        info_spx = spx.info
+        elapsed = (datetime.now() - t0).total_seconds()
+        info["yahoo_status"] = "ok"
+        info["yahoo_elapsed_s"] = round(elapsed, 2)
+        info["spot"] = info_spx.get("regularMarketPrice", "N/A")
+    except Exception as e:
+        info["yahoo_status"] = "error"
+        info["yahoo_error"] = str(e)
+
+    return info
 
 
 @app.get("/spx/spot", response_model=SpotResponse, tags=["SPX"])
