@@ -1,7 +1,7 @@
 """
 SPX Options Proxy — alimenta el GEX engine de misterevenue.com con datos reales de opciones SPX.
 
-Corre en Render.com como servicio web independiente.
+Corre en Render.com o VPS como servicio web independiente.
 Endpoints:
   GET /spx/options  → options chain completa (0-14 DTE, hasta 10 expiraciones)
   GET /spx/spot     → solo el spot price de SPX (rápido, sin options)
@@ -28,11 +28,6 @@ CACHE: dict = {}
 CACHE_TTL_S = int(os.getenv("CACHE_TTL_S", "15"))
 
 
-# ── No forzar session personalizada ──
-# yfinance 1.x ya usa curl_cffi con impersonate="chrome" por defecto via
-# yfinance._http. Pasarle una session externa (incluso curl_cffi) puede
-# desincronizar el singleton YfData (cookie/crumb). Mejor dejarlo usar
-# su propia sesión interna.
 def _get_spx() -> yf.Ticker:
     return yf.Ticker("^SPX")
 
@@ -145,62 +140,6 @@ def _safe_int(v, default=None):
 def health():
     """Health check del servicio."""
     return {"status": "ok", "service": "spx-options-proxy"}
-
-
-@app.get("/debug", tags=["Monitor"])
-def debug():
-    """Diagnóstico para ver el estado de la conexión con Yahoo Finance."""
-    import sys
-    info = {
-        "python": sys.version,
-    }
-    try:
-        from curl_cffi.requests import Session
-        info["curl_cffi"] = True
-    except Exception:
-        info["curl_cffi"] = False
-
-    # Test Yahoo connection
-    try:
-        spx = _get_spx()
-        t0 = datetime.now()
-        info_spx = spx.info
-        elapsed = (datetime.now() - t0).total_seconds()
-        info["yahoo_info"] = "ok"
-        info["yahoo_info_elapsed_s"] = round(elapsed, 2)
-        info["spot"] = info_spx.get("regularMarketPrice", "N/A")
-    except Exception as e:
-        info["yahoo_info"] = "error"
-        info["yahoo_info_error"] = str(e)
-
-    # Test options endpoint
-    try:
-        t0 = datetime.now()
-        opts = spx.options
-        elapsed = (datetime.now() - t0).total_seconds()
-        info["yahoo_options"] = "ok"
-        info["yahoo_options_elapsed_s"] = round(elapsed, 2)
-        info["expirations_count"] = len(opts)
-        info["first_expirations"] = opts[:3]
-    except Exception as e:
-        info["yahoo_options"] = "error"
-        info["yahoo_options_error"] = str(e)[:200]
-
-    # Test option_chain for one expiry
-    try:
-        if info.get("yahoo_options") == "ok" and opts:
-            t0 = datetime.now()
-            chain = spx.option_chain(opts[0])
-            elapsed = (datetime.now() - t0).total_seconds()
-            info["yahoo_chain"] = "ok"
-            info["yahoo_chain_elapsed_s"] = round(elapsed, 2)
-            info["calls_count"] = len(chain.calls)
-            info["puts_count"] = len(chain.puts)
-    except Exception as e:
-        info["yahoo_chain"] = "error"
-        info["yahoo_chain_error"] = str(e)[:200]
-
-    return info
 
 
 @app.get("/spx/spot", response_model=SpotResponse, tags=["SPX"])
